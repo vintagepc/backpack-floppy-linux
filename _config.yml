@@ -1,0 +1,7 @@
+theme: jekyll-theme-hacker
+show_downloads: "true"
+title: Backpack Floppy Drivers for Linux
+description: Micro Solutions Backpack Parallel port Floppy Drivers and Tools for Linux
+repository: vintagepc/backpack-floppy-linux
+github:
+  tar_url: https://github.com/vintagepc/backpack-floppy-linux/releases
