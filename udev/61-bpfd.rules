@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0
+# Backpack parallel-port floppy drives (bpfd): /dev/bp<ID>fd<N>
+#
+# Identity: udisks creates a drive object only for devices with a serial,
+# WWN or path identifier; the disks sit below an auxiliary bus device, for
+# which path_id provides none. The serial is the unit serial number from its
+# configuration EEPROM plus the drive number (bpfd_serial, e.g. 12345643-0);
+# if the driver found none, it is derived from the kernel name.
+#
+# Filesystem probing: the generic persistent-storage rules run blkid only for
+# a fixed list of kernel names and must be imported to work. Its open triggers
+# media detection; a detected capacity produces a change event, on which the
+# probe finds the media already validated. Without media the open fails and
+# no properties are set.
+#
+# Content changes: the device is watched (inotify), so that closing it after writing (fdformat, mkfs,
+# dd) produces a change event and the filesystem is probed again.
+#
+# bpfd_poll_msecs reflects the bpfd module parameter `poll` (seconds).
+#  0: no media change polling. The drive is tagged as a floppy drive, which
+#     udisks treats as having no reliable media change detection (media is
+#     checked on open/access), same as the in-kernel fd driver.
+# >0: the kernel polls for media changes at this interval and emits change
+#     events; the drive is left as a generic removable device.
+
+SUBSYSTEM!="block", GOTO="bpfd_end"
+KERNEL!="bp[0-9][0-9]fd[0-9]", GOTO="bpfd_end"
+ACTION=="remove", GOTO="bpfd_end"
+
+OPTIONS+="watch"
+
+ENV{ID_VENDOR}="Micro_Solutions"
+ENV{ID_MODEL}="Backpack_Floppy"
+ATTR{bpfd_serial}=="?*", ENV{ID_SERIAL}="Backpack_Floppy_$attr{bpfd_serial}", ENV{ID_SERIAL_SHORT}="$attr{bpfd_serial}"
+ATTR{bpfd_serial}!="?*", ENV{ID_SERIAL}="Backpack_Floppy_%k"
+SUBSYSTEMS=="usb", ENV{ID_BUS}="usb"
+
+ATTR{bpfd_poll_msecs}=="0", ENV{ID_DRIVE_FLOPPY}="1"
+ACTION=="add", ATTR{bpfd_poll_msecs}!="0", ATTR{events_poll_msecs}="$attr{bpfd_poll_msecs}"
+
+IMPORT{builtin}="blkid"
+
+LABEL="bpfd_end"
