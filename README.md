@@ -3,7 +3,8 @@
 Linux support for the Micro Solutions **Backpack** parallel-port floppy drive, on a native
 parallel port or through the **Backpack Series 6 USB cable** with replacement cable
 firmware. Each drive appears as a removable block device (`/dev/bp43fd0`, …) that works
-with `dd`, `mount`, `fdformat`, `mkfs.fat`, mtools and udisks-based desktops.
+with `dd`, `mount`, `fdformat`, `mkfs.fat`, mtools and udisks-based desktops. Units with
+the 50772 interface ASIC and the earlier 40772/40772A units are supported.
 
 > [!CAUTION]
 > The Parallel interface has not been tested. Unfortunately, my board suffered damage due to a 5V supply short and several components, including
@@ -20,11 +21,13 @@ hardware and protocol notes.
 | Directory | Content |
 |---|---|
 | `firmware/` | 8051 engine firmware for the cable's EZ-USB controller (SDCC). RAM-loaded; the cable is never reflashed. |
-| `kernel/` | Out-of-tree modules: `bpfd` (floppy driver); `bpusb` and `bpfd_usb` (USB cable transport); `bpfd_pp` (parallel-port transport) |
+| `kernel/` | Out-of-tree modules: `bpfd` (floppy driver); `bpusb` and `bpfd_usb` (USB cable transport, 50772 units); `bpfd_pp` (parallel-port transport, 50772 and 40772 units) |
 | `udev/` | udev rule for device identity and desktop integration |
-| `tools/` | Python bench tools (pyusb) and a floppy ioctl exerciser |
+| `tools/` | Python bench tools (USB cable through pyusb, native port through ppdev) and a floppy ioctl exerciser |
 
 ## Quick start
+USB cable:
+
 ```sh
 make -C firmware && make -C kernel
 sudo install -D -m 644 firmware/bpusb.bin /lib/firmware/backpack/bpusb.bin
@@ -32,14 +35,26 @@ sudo install -m 644 udev/61-bpfd.rules /etc/udev/rules.d/
 sudo insmod kernel/bpusb.ko && sudo insmod kernel/bpfd.ko && sudo insmod kernel/bpfd_usb.ko
 ```
 
-Requires Linux 6.4 or later and SDCC. See the wiki's
+Native parallel port:
+
+```sh
+make -C kernel
+sudo install -m 644 udev/61-bpfd.rules /etc/udev/rules.d/
+sudo modprobe parport_pc && sudo insmod kernel/bpfd.ko && sudo insmod kernel/bpfd_pp.ko
+```
+
+Requires Linux 6.4 or later; SDCC for the cable firmware. See the wiki's
 [Installation](https://github.com/vintagepc/backpack-floppy-linux/wiki/Installation)
 page.
 
 ## Status
-Reading, writing and formatting work over the USB cable (tested with 720K, 1.44M, 360K
-and 1.2M media). The native parallel-port transport is implemented and awaiting hardware
-tests.
+- **50772 units:** reading, writing and formatting work over the USB cable (tested with
+  720K, 1.44M, 360K and 1.2M media). On a native parallel port only the select has been
+  verified.
+- **40772 units:** reading, writing and formatting work on a native parallel port (tested
+  with 720K and 1.44M media). The cable firmware does not implement the 40772 protocol.
+
+See the wiki's [Status and roadmap](https://github.com/vintagepc/backpack-floppy-linux/wiki/Status-and-Roadmap).
 
 According to some sources, a beta Linux driver for the Backpack floppy once existed but has been lost; 
 hence this project to allow a Backpack floppy unit to be
@@ -53,7 +68,7 @@ used from a modern Linux machine over a parallel port or the Backpack USB cable.
 ## Clean-room statement
 The official Micro Solutions drivers prohibit reverse engineering. They, the stock cable
 firmware and protocol traces of them were not used. Protocol knowledge comes from open
-source reference material, pin mapping measurements, and hardware experiments; every source is listed on the wiki's
+source reference material, public patents, pin mapping measurements, and hardware experiments; every source is listed on the wiki's
 [References](https://github.com/vintagepc/backpack-floppy-linux/wiki/References) page.
 
 ## Credits

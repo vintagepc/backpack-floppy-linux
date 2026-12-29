@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Backpack parallel-port floppy (Micro Solutions 50772 board, PC8477 FDC):
- * transport-independent block driver core.
+ * Backpack parallel-port floppy (Micro Solutions 50772 board with PC8477 FDC,
+ * 40772 board with MCS3201 FDC): transport-independent block driver core.
  *
- * The FDC is reached through the 50772 register window (bpfd.h). Data moves
- * between the FDC and the board's buffer RAM by on-board DMA; the host
- * streams the buffer through register 0x80. The FDC interrupt is polled via
- * register 0x0B bit 7.
+ * The FDC is reached through the 50772 register window (bpfd.h); transports
+ * for other boards translate it. Data moves between the FDC and the board's
+ * buffer RAM by on-board DMA; the host streams the buffer through register
+ * 0x80. Interrupt waits are implemented by the transport.
  *
  * Block devices: bp<code>fd<N>, one per drive configured in the unit's
- * EEPROM (words 3 and 4). Media geometry is detected on open after a media
- * change. Reads are served from a one-cylinder cache per drive filled by a
- * multi-track READ DATA; writes are issued per contiguous run within a track
- * and update the cache.
+ * EEPROM (words 3 and 4) or in the `types` parameter. Media geometry is
+ * detected on open after a media change. Reads are served from a
+ * one-cylinder cache per drive filled by a multi-track READ DATA; writes are
+ * issued per contiguous run within a track and update the cache.
+ *
+ * At attach the buffer RAM is tested (`dramtest`); a unit with a failing
+ * buffer is not attached.
  *
  * The unit's configuration EEPROM (93C46) is only ever read: the microwire
- * helper emits the READ instruction exclusively, and the device stays
+ * helpers emit the READ instruction exclusively, and the device stays
  * write-disabled without an EWEN instruction.
  */
 
@@ -104,6 +107,28 @@ module_param(retries, uint, 0644);
 MODULE_PARM_DESC(retries, "Attempts per transfer on the plain path, with recalibration "
 		 "between attempts (default 6)");
 
+static bool dramtest = true;
+module_param(dramtest, bool, 0644);
+MODULE_PARM_DESC(dramtest, "Test the unit's buffer RAM at attach and refuse a unit that fails "
+		 "(default on)");
+
+static bool stream = true;
+module_param(stream, bool, 0644);
+MODULE_PARM_DESC(stream, "Transfer the buffer while the DMA runs, on boards that support it "
+		 "(default on); retries use the sequential path");
+
+static bool rotate = true;
+module_param(rotate, bool, 0644);
+MODULE_PARM_DESC(rotate, "Streamed whole-cylinder transfers start at the next sector under the "
+		 "head instead of sector 1 (default on)");
+
+#define BPFD_MAX_TYPE_ARGS	8
+static char *type_args[BPFD_MAX_TYPE_ARGS];
+static int ntype_args;
+module_param_array_named(types, type_args, charp, &ntype_args, 0444);
+MODULE_PARM_DESC(types, "Drive types overriding the unit's EEPROM, per unit: CODE:T0[:T1], "
+		 "T = EEPROM type code 0-8 or - for no drive (e.g. 68:7:2)");
+
 static int bpfd_major;
 static DEFINE_IDA(bpfd_minors);
 
@@ -157,7 +182,8 @@ struct bpfd_geom {
 
 struct bpfd_drive {
 	struct bpfd_unit *unit;
-	unsigned int nr;
+	unsigned int nr;		/* FDC drive select (EEPROM slot) */
+	unsigned int idx;		/* position among the unit's defined drives; names the disk */
 	u8 type;			/* EEPROM drive type code */
 	struct gendisk *disk;
 	struct blk_mq_tag_set tag_set;
@@ -182,6 +208,7 @@ struct bpfd_drive {
 
 	u8 *cache;			/* last cylinder read, natural sector order */
 	int cache_cyl;			/* -1 = empty */
+	unsigned int attempt;		/* attempt number within with_retries() */
 	u8 *raw;			/* staging for a streamed cylinder */
 	u8 *rqbuf;			/* request bounce buffer */
 
@@ -205,6 +232,9 @@ struct bpfd_unit {
 	const struct bpfd_transport_ops *ops;
 	void *ctx;
 	u8 code;
+	struct bpfd_unit_info info;
+	bool chain;			/* pipelined transfers (fdc_chain, two buffer slots) */
+	bool stream;			/* fdc_stream present and not refused by the board */
 	char serial[BPFD_EE_SERIAL_LEN + 1];	/* empty if not found */
 	struct device *parent;
 	struct mutex lock;
@@ -259,7 +289,8 @@ static int ee_clock(struct bpfd_unit *u, u8 *p6, int bit)
 	return u->ops->reg_write(u->ctx, BP_REG_EEPROM, v, 3);
 }
 
-static int ee_read_word(struct bpfd_unit *u, u8 addr, u16 *word)
+/* 50772 register sequence: port 6 = EN/CS/DI/SK, DO on port 0 bit 7. */
+static int ee_read_word_regs(struct bpfd_unit *u, u8 addr, u16 *word)
 {
 	/* start bit 1, READ opcode 10, 6 address bits MSB first */
 	static const u8 insn[3] = { 1, 1, 0 };
@@ -284,6 +315,26 @@ static int ee_read_word(struct bpfd_unit *u, u8 addr, u16 *word)
 	ret = ret ?: reg_wr(u, BP_REG_EEPROM, p6);
 	p6 &= ~0x08;
 	ret = ret ?: reg_wr(u, BP_REG_EEPROM, p6);
+	return ret;
+}
+
+/* Reads EEPROM words first..first+n-1 (READ instruction only). */
+static int ee_read_words(struct bpfd_unit *u, u8 first, unsigned int n, u16 *words)
+{
+	unsigned int i;
+	int ret = -EOPNOTSUPP;
+
+	if (u->ops->ee_read) {
+		ret = 0;
+		for (i = 0; i < n && !ret; i++)
+			ret = u->ops->ee_read(u->ctx, first + i, &words[i]);
+		if (ret != -EOPNOTSUPP)
+			return ret;
+	}
+	ret = reg_wr(u, BP_REG_EEGATE, 0x40);
+	for (i = 0; i < n && !ret; i++)
+		ret = ee_read_word_regs(u, first + i, &words[i]);
+	reg_wr(u, BP_REG_EEGATE, 0x00);
 	return ret;
 }
 
@@ -424,7 +475,15 @@ static int read_id(struct bpfd_drive *d, u8 head, u8 *res)
 	return (res[0] & ST0_IC) ? -EIO : 0;
 }
 
-/* --- media change (DIR bit 7: 0 = changed/absent; see protocol notes) --- */
+/*
+ * --- media change: DIR bit 7, 0 = changed/absent on the 50772 (PC8477), 1 on
+ * the 40772 (MCS3201); see protocol notes ---
+ */
+
+static bool dir_changed(struct bpfd_unit *u, u8 dir)
+{
+	return u->info.dskchg_high ? (dir & 0x80) : !(dir & 0x80);
+}
 
 static int media_changed(struct bpfd_drive *d, bool *changed)
 {
@@ -433,7 +492,7 @@ static int media_changed(struct bpfd_drive *d, bool *changed)
 
 	ret = ret ?: d->unit->ops->reg_read(d->unit->ctx, BP_REG_DIR, &dir);
 	if (!ret)
-		*changed = !(dir & 0x80);
+		*changed = dir_changed(d->unit, dir);
 	return ret;
 }
 
@@ -563,7 +622,7 @@ static int probe_geometry(struct bpfd_drive *d)
 	struct bpfd_unit *u = d->unit;
 	const u8 *rates;
 	unsigned int nrates, i;
-	u8 res[16];
+	u8 res[16] = {};
 	int ret, k;
 
 	rate_candidates(d->type, &rates, &nrates);
@@ -573,6 +632,8 @@ static int probe_geometry(struct bpfd_drive *d)
 		if (ret)
 			return ret;
 		ret = read_id(d, 0, res);
+		dev_dbg(u->parent, "%s: READ ID at rate %u: %d, %7ph\n", d->disk->disk_name,
+			rates[i], ret, res);
 		if (ret == -ETIMEDOUT)
 			fdc_reset(u);
 		if (!ret)
@@ -664,6 +725,11 @@ static int detect_media(struct bpfd_drive *d)
 		}
 	}
 
+	if (d->heads * d->spt * BPFD_SECTOR > u->info.buf_bytes) {
+		dev_warn(u->parent, "%s: %u-sector cylinders exceed the %u-byte buffer of the %s board\n",
+			 d->disk->disk_name, d->heads * d->spt, u->info.buf_bytes, u->info.board);
+		return -EMEDIUMTYPE;
+	}
 	ret = sense_wp(d);
 	if (ret)
 		return ret;
@@ -676,6 +742,19 @@ static int detect_media(struct bpfd_drive *d)
 		 d->rate == RATE_250K ? "250" : "1000",
 		 d->step == 2 ? ", double-stepped" : "", d->wp ? ", write-protected" : "");
 	return 0;
+}
+
+/*
+ * Announces the media size, with I/O hints: one track as the minimum and one
+ * cylinder (one transfer) as the optimal I/O size.
+ */
+static void media_announce(struct bpfd_drive *d, u8 cyls, u8 heads, u8 spt)
+{
+	struct request_queue *q = d->disk->queue;
+
+	blk_queue_io_min(q, spt * BPFD_SECTOR);
+	blk_queue_io_opt(q, heads * spt * BPFD_SECTOR);
+	set_capacity_and_notify(d->disk, (sector_t)cyls * heads * spt);
 }
 
 /* Media gone or exchanged: FDSETPRM geometry applies to the old media only. */
@@ -729,6 +808,122 @@ static int xfer_result(const u8 *res, unsigned int n)
 	return -EIO;
 }
 
+/* Next sector to arrive under head 0, from READ ID (1 after the last). */
+static int first_arriving(struct bpfd_drive *d, u8 *start)
+{
+	u8 res[16];
+	int ret = read_id(d, 0, res);
+
+	if (ret)
+		return ret;
+	*start = res[5] + 1;
+	if (*start < 1 || *start > d->spt)
+		*start = 1;
+	return 0;
+}
+
+static void xfer_cmd(struct bpfd_drive *d, u8 *cmd, bool write, bool mt, u8 cyl,
+		     u8 first, u8 last)
+{
+	cmd[0] = (write ? FD_WRITE : FD_READ) | (mt ? FD_MT : 0);
+	cmd[1] = d->nr;
+	cmd[2] = cyl;
+	cmd[3] = 0;
+	cmd[4] = first;
+	cmd[5] = 2;
+	cmd[6] = last;
+	cmd[7] = d->gpl;
+	cmd[8] = 0xFF;
+}
+
+/* First command of a split transfer: normal, or end of cylinder without TC. */
+static int first_result_ok(const u8 *res, unsigned int n)
+{
+	if (n != 7)
+		return -EIO;
+	if ((res[0] & ST0_IC) == 0)
+		return 0;
+	if ((res[0] & ST0_IC) == 0x40 && res[1] == ST1_EN && res[2] == 0)
+		return 0;
+	return xfer_result(res, n);
+}
+
+/* Restores natural sector order from the rotated read layout. */
+static void unrotate(struct bpfd_drive *d, const u8 *raw, u8 *dst, u8 start)
+{
+	unsigned int head_part = (start - 1) * BPFD_SECTOR;
+	unsigned int len = d->heads * d->spt * BPFD_SECTOR;
+
+	memcpy(dst + head_part, raw, len - head_part);
+	memcpy(dst, raw + len - head_part, head_part);
+}
+
+/*
+ * Whole cylinder through fdc_stream; reads land in d->cache. With `rotate`
+ * the transfer starts at the next sector to arrive: a multi-track command
+ * covers head 0 from that sector to the end of the cylinder, a second one
+ * head 0 sectors 1..start-1, in one DMA. The buffer then holds the rotated
+ * order, staged in d->raw. -EOPNOTSUPP if the board does not stream.
+ */
+static int stream_cylinder(struct bpfd_drive *d, u8 cyl, bool write, const u8 *data)
+{
+	struct bpfd_unit *u = d->unit;
+	unsigned int len = d->heads * d->spt * BPFD_SECTOR, head_part;
+	struct bpfd_stream s = {};
+	u8 cmd[9], cmd2[9], start = 1;
+	int ret;
+
+	if (rotate && first_arriving(d, &start))
+		start = 1;
+	head_part = (start - 1) * BPFD_SECTOR;
+	xfer_cmd(d, cmd, write, d->heads == 2, cyl, start, d->spt);
+	s.cmd = cmd;
+	s.ncmd = 9;
+	s.write = write;
+	s.len = len;
+	s.timeout_ms = BPFD_XFER_TIMEOUT_MS;
+	if (start > 1) {
+		xfer_cmd(d, cmd2, write, false, cyl, 1, start - 1);
+		s.cmd2 = cmd2;
+		s.ncmd2 = 9;
+		s.len1 = len - head_part;
+		s.buf = d->raw;
+		if (write) {
+			memcpy(d->raw, data + head_part, len - head_part);
+			memcpy(d->raw + len - head_part, data, head_part);
+		}
+	} else {
+		s.buf = write ? (u8 *)data : d->cache;
+	}
+
+	ret = u->ops->fdc_stream(u->ctx, &s);
+	if (ret == -EOPNOTSUPP) {
+		u->stream = false;
+		return ret;
+	}
+	if (!ret && s.cmd2) {
+		ret = first_result_ok(s.res1, s.nres1);
+		if (ret) {
+			diag_note(d, write ? "write (first)" : "read (first)", cyl, start, ret,
+				  s.res1, s.nres1);
+			return ret;
+		}
+	}
+	ret = ret ?: xfer_result(s.res, s.nres);
+	if (ret) {
+		diag_note(d, write ? "write" : "read", cyl, start, ret, s.res, s.nres);
+		return ret;
+	}
+	if (!write && start > 1)
+		unrotate(d, d->raw, d->cache, start);
+	return 0;
+}
+
+static bool use_stream(struct bpfd_drive *d)
+{
+	return stream && d->unit->stream && !d->attempt;
+}
+
 static int read_cylinder_once(struct bpfd_drive *d, u8 cyl)
 {
 	struct bpfd_unit *u = d->unit;
@@ -736,22 +931,23 @@ static int read_cylinder_once(struct bpfd_drive *d, u8 cyl)
 	u8 cmd[9], res[16];
 	int ret;
 
+	if (len > u->info.buf_bytes)
+		return -EINVAL;
 	ret = set_rate(u, d->rate);
 	ret = ret ?: seek(d, cyl * d->step);
-	ret = ret ?: dma_setup(u, true);
+	if (ret)
+		return ret;
+	if (use_stream(d)) {
+		ret = stream_cylinder(d, cyl, false, NULL);
+		if (ret != -EOPNOTSUPP)
+			return ret;
+	}
+	xfer_cmd(d, cmd, false, d->heads == 2, cyl, 1, d->spt);
+	n = 0;
+	ret = dma_setup(u, true);
 	ret = ret ?: dma_start(u, true, len);
 	if (ret)
 		return ret;
-	cmd[0] = FD_READ | (d->heads == 2 ? FD_MT : 0);
-	cmd[1] = d->nr;
-	cmd[2] = cyl;
-	cmd[3] = 0;
-	cmd[4] = 1;
-	cmd[5] = 2;
-	cmd[6] = d->spt;
-	cmd[7] = d->gpl;
-	cmd[8] = 0xFF;
-	n = 0;
 	ret = fdc(u, cmd, 9, 0, BPFD_XFER_TIMEOUT_MS, res, &n);
 	reg_wr(u, BP_REG_DMA_CTL, 0);
 	ret = ret ?: xfer_result(res, n);
@@ -762,33 +958,63 @@ static int read_cylinder_once(struct bpfd_drive *d, u8 cyl)
 	return ret;
 }
 
+/*
+ * Writes `count` sectors from (cyl, head, sect) within one track, or a whole
+ * two-sided cylinder with one multi-track command (head 0, sector 1, count =
+ * 2 x spt).
+ */
 static int write_track_once(struct bpfd_drive *d, u8 cyl, u8 head, u8 sect,
 			    unsigned int count, const u8 *data)
 {
 	struct bpfd_unit *u = d->unit;
 	unsigned int len = count * BPFD_SECTOR, n;
+	bool mt = d->heads == 2 && !head && sect == 1 && count == 2 * d->spt;
 	u8 cmd[9], res[16];
 	int ret;
 
+	if (len > u->info.buf_bytes)
+		return -EINVAL;
 	ret = set_rate(u, d->rate);
 	ret = ret ?: seek(d, cyl * d->step);
-	ret = ret ?: dma_setup(u, false);
-	ret = ret ?: u->ops->buf_write(u->ctx, data, len);
-	ret = ret ?: dma_start(u, false, len);
 	if (ret)
 		return ret;
-	cmd[0] = FD_WRITE;
+	if (use_stream(d) && !head && sect == 1 && count == d->heads * d->spt) {
+		ret = stream_cylinder(d, cyl, true, data);
+		if (ret != -EOPNOTSUPP)
+			return ret;
+	}
+	cmd[0] = FD_WRITE | (mt ? FD_MT : 0);
 	cmd[1] = (head << 2) | d->nr;
 	cmd[2] = cyl;
 	cmd[3] = head;
 	cmd[4] = sect;
 	cmd[5] = 2;
-	cmd[6] = sect + count - 1;
+	cmd[6] = mt ? d->spt : sect + count - 1;
 	cmd[7] = d->gpl;
 	cmd[8] = 0xFF;
 	n = 0;
-	ret = fdc(u, cmd, 9, 0, BPFD_XFER_TIMEOUT_MS, res, &n);
-	reg_wr(u, BP_REG_DMA_CTL, 0);
+	ret = -EOPNOTSUPP;
+	if (use_stream(d)) {
+		struct bpfd_stream s = {
+			.cmd = cmd, .ncmd = 9, .write = true, .buf = (u8 *)data,
+			.len = len, .timeout_ms = BPFD_XFER_TIMEOUT_MS,
+		};
+
+		ret = u->ops->fdc_stream(u->ctx, &s);
+		if (ret == -EOPNOTSUPP)
+			u->stream = false;
+		n = s.nres;
+		memcpy(res, s.res, sizeof(s.res));
+	}
+	if (ret == -EOPNOTSUPP) {
+		ret = dma_setup(u, false);
+		ret = ret ?: u->ops->buf_write(u->ctx, data, len);
+		ret = ret ?: dma_start(u, false, len);
+		if (ret)
+			return ret;
+		ret = fdc(u, cmd, 9, 0, BPFD_XFER_TIMEOUT_MS, res, &n);
+		reg_wr(u, BP_REG_DMA_CTL, 0);
+	}
 	ret = ret ?: xfer_result(res, n);
 	if (ret)
 		diag_note(d, "write", cyl, sect, ret, res, n);
@@ -800,6 +1026,7 @@ static int with_retries(struct bpfd_drive *d, int (*fn)(struct bpfd_drive *, voi
 	int i, ret = -EIO;
 
 	for (i = 0; i < max(retries, 1u); i++) {
+		d->attempt = i;
 		ret = fn(d, arg);
 		if (!ret || ret == -EROFS || ret == -ENODEV)
 			return ret;
@@ -862,33 +1089,6 @@ static unsigned int cyl_bytes(struct bpfd_drive *d)
 	return d->heads * d->spt * BPFD_SECTOR;
 }
 
-static int first_arriving(struct bpfd_drive *d, u8 *start)
-{
-	u8 res[16];
-	int ret = read_id(d, 0, res);
-
-	if (ret)
-		return ret;
-	*start = res[5] + 1;
-	if (*start < 1 || *start > d->spt)
-		*start = 1;
-	return 0;
-}
-
-static void xfer_cmd(struct bpfd_drive *d, u8 *cmd, bool write, bool mt, u8 cyl,
-		     u8 first, u8 last)
-{
-	cmd[0] = (write ? FD_WRITE : FD_READ) | (mt ? FD_MT : 0);
-	cmd[1] = d->nr;
-	cmd[2] = cyl;
-	cmd[3] = 0;
-	cmd[4] = first;
-	cmd[5] = 2;
-	cmd[6] = last;
-	cmd[7] = d->gpl;
-	cmd[8] = 0xFF;
-}
-
 static int fast_start(struct bpfd_drive *d, u8 cyl, bool write, u8 start)
 {
 	struct bpfd_unit *u = d->unit;
@@ -905,18 +1105,6 @@ static int fast_start(struct bpfd_drive *d, u8 cyl, bool write, u8 start)
 		return ret;
 	xfer_cmd(d, cmd, write, d->heads == 2, cyl, start, d->spt);
 	return fdc(u, cmd, 9, BPFD_CMD_ONLY, BPFD_XFER_TIMEOUT_MS, NULL, NULL);
-}
-
-/* First command of a split transfer: normal, or end of cylinder without TC. */
-static int first_result_ok(const u8 *res, unsigned int n)
-{
-	if (n != 7)
-		return -EIO;
-	if ((res[0] & ST0_IC) == 0)
-		return 0;
-	if ((res[0] & ST0_IC) == 0x40 && res[1] == ST1_EN && res[2] == 0)
-		return 0;
-	return xfer_result(res, n);
 }
 
 static int fast_finish(struct bpfd_drive *d, u8 cyl, bool write, u8 start)
@@ -959,16 +1147,6 @@ static int fast_finish(struct bpfd_drive *d, u8 cyl, bool write, u8 start)
 out:
 	reg_wr(u, BP_REG_DMA_CTL, 0);
 	return ret;
-}
-
-/* Restores natural sector order from the rotated read layout. */
-static void unrotate(struct bpfd_drive *d, const u8 *raw, u8 *dst, u8 start)
-{
-	unsigned int head_part = (start - 1) * BPFD_SECTOR;
-	unsigned int len = cyl_bytes(d);
-
-	memcpy(dst + head_part, raw, len - head_part);
-	memcpy(dst, raw + len - head_part, head_part);
 }
 
 /* Copies the part of cylinder `cyl` (in d->cache) that the request covers. */
@@ -1112,7 +1290,7 @@ static int do_read(struct bpfd_drive *d, sector_t lba, u8 *buf, unsigned int cou
 		unsigned int off = lba % per_cyl;
 		unsigned int n = min(count, per_cyl - off);
 
-		if (d->cache_cyl != cyl && d->unit->ops->fdc_chain) {
+		if (d->cache_cyl != cyl && d->unit->chain) {
 			u8 last = (lba + count - 1) / per_cyl;
 			unsigned int done;
 
@@ -1157,7 +1335,7 @@ static int do_write(struct bpfd_drive *d, sector_t lba, const u8 *buf, unsigned 
 		unsigned int off = lba % per_cyl;
 		int ret;
 
-		if (!off && count >= per_cyl && d->unit->ops->fdc_chain) {
+		if (!off && count >= per_cyl && d->unit->chain) {
 			u8 c0 = lba / per_cyl;
 			u8 c1 = c0 + count / per_cyl - 1;
 			unsigned int done;
@@ -1178,6 +1356,10 @@ static int do_write(struct bpfd_drive *d, sector_t lba, const u8 *buf, unsigned 
 		w.head = off / d->spt;
 		w.sect = off % d->spt + 1;
 		w.count = min_t(unsigned int, count, d->spt - (w.sect - 1));
+		/* whole cylinder in one multi-track command when it fits the buffer */
+		if (!off && count >= per_cyl && d->heads == 2 &&
+		    per_cyl * BPFD_SECTOR <= d->unit->info.buf_bytes)
+			w.count = per_cyl;
 		w.data = buf;
 		ret = with_retries(d, write_fn, &w);
 		if (ret)
@@ -1358,7 +1540,7 @@ static int probe_latch(struct bpfd_drive *d, bool *latched, bool step)
 	if (dor != u->dor)
 		ret = set_dor(u, dor);
 	ret = ret ?: u->ops->reg_read(u->ctx, BP_REG_DIR, &dir);
-	if (!ret && !(dir & 0x80) && step) {
+	if (!ret && dir_changed(u, dir) && step) {
 		/* a step pulse clears the latch only if media is present */
 		d->recal_needed = true;
 		ret = seek(d, 1);
@@ -1366,7 +1548,7 @@ static int probe_latch(struct bpfd_drive *d, bool *latched, bool step)
 		ret = ret ?: u->ops->reg_read(u->ctx, BP_REG_DIR, &dir);
 	}
 	if (!ret)
-		*latched = !(dir & 0x80);
+		*latched = dir_changed(u, dir);
 	if (!(prev & DOR_MOTOR(d->nr)))
 		set_dor(u, (u->dor & ~DOR_MOTOR(d->nr)));
 	return ret;
@@ -1433,7 +1615,7 @@ unlock:
 		set_capacity_and_notify(disk, 0);
 	if (inserted) {
 		set_disk_ro(disk, d->wp);
-		set_capacity_and_notify(disk, (sector_t)d->cyls * d->heads * d->spt);
+		media_announce(d, d->cyls, d->heads, d->spt);
 	}
 	return ev;
 }
@@ -1459,7 +1641,7 @@ static int bpfd_revalidate(struct bpfd_drive *d)
 		return ret;
 	}
 	set_disk_ro(d->disk, d->wp);
-	set_capacity_and_notify(d->disk, (sector_t)d->cyls * d->heads * d->spt);
+	media_announce(d, d->cyls, d->heads, d->spt);
 	return 0;
 }
 
@@ -1629,6 +1811,8 @@ static int set_prm(struct bpfd_drive *d, blk_mode_t mode, bool def,
 	ret = floppy_to_geom(f, &g);
 	if (ret)
 		return ret;
+	if (g.heads * g.spt * BPFD_SECTOR > u->info.buf_bytes)
+		return -EINVAL;
 
 	mutex_lock(&u->lock);
 	if (def) {
@@ -1651,7 +1835,7 @@ static int set_prm(struct bpfd_drive *d, blk_mode_t mode, bool def,
 	if (ret)
 		return ret;
 	set_disk_ro(d->disk, d->wp);
-	set_capacity_and_notify(d->disk, (sector_t)g.cyls * g.heads * g.spt);
+	media_announce(d, g.cyls, g.heads, g.spt);
 	return 0;
 }
 
@@ -1880,7 +2064,7 @@ static ssize_t bpfd_serial_show(struct device *dev, struct device_attribute *att
 
 	if (!d->unit->serial[0])
 		return sysfs_emit(buf, "\n");
-	return sysfs_emit(buf, "%s-%u\n", d->unit->serial, d->nr);
+	return sysfs_emit(buf, "%s-%u\n", d->unit->serial, d->idx);
 }
 static DEVICE_ATTR_RO(bpfd_serial);
 
@@ -1947,7 +2131,7 @@ static int drive_add_disk(struct bpfd_drive *d)
 	if (poll)
 		disk->event_flags = DISK_EVENT_FLAG_POLL | DISK_EVENT_FLAG_UEVENT;
 	snprintf(disk->disk_name, sizeof(disk->disk_name), "bp%02ufd%u",
-		 d->unit->code, d->nr);
+		 d->unit->code, d->idx);
 	blk_queue_logical_block_size(disk->queue, BPFD_SECTOR);
 	blk_queue_max_hw_sectors(disk->queue, BPFD_MAX_RQ_SECTORS);
 	set_capacity(disk, 0);
@@ -2008,20 +2192,67 @@ static void decode_serial(struct bpfd_unit *u, const u16 *w)
 	u->serial[BPFD_EE_SERIAL_LEN] = 0;
 }
 
+/* Address-derived test byte: neighbouring cells, rows and banks differ. */
+static u8 dram_pattern(u32 a, u8 invert)
+{
+	return (a ^ ((a >> 8) * 0x3B) ^ ((a >> 16) * 0xA7)) ^ invert;
+}
+
+/*
+ * Writes the whole buffer RAM sequentially from pointer 0 with the pattern,
+ * reads it back, then repeats with the complement. -EIO on a mismatch.
+ */
+static int dram_test(struct bpfd_unit *u)
+{
+	unsigned int len = u->info.buf_bytes, i, pass, bad = 0, first = 0;
+	u8 *buf, got = 0, want = 0;
+	int ret = 0;
+
+	buf = kvmalloc(len, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	for (pass = 0; pass < 2 && !ret && !bad; pass++) {
+		u8 inv = pass ? 0xFF : 0x00;
+
+		for (i = 0; i < len; i++)
+			buf[i] = dram_pattern(i, inv);
+		ret = reg_wr(u, BP_REG_DMA_CTL, 0x00);
+		ret = ret ?: reg_wr24(u, BP_REG_BUFPTR, 0);
+		ret = ret ?: u->ops->buf_write(u->ctx, buf, len);
+		ret = ret ?: reg_wr24(u, BP_REG_BUFPTR, 0);
+		ret = ret ?: u->ops->buf_read(u->ctx, buf, len);
+		for (i = 0; i < len && !ret; i++) {
+			if (buf[i] == dram_pattern(i, inv))
+				continue;
+			if (!bad++) {
+				first = i;
+				got = buf[i];
+				want = dram_pattern(i, inv);
+			}
+		}
+	}
+	kvfree(buf);
+	if (ret)
+		return ret;
+	if (bad) {
+		dev_err(u->parent, "unit %u: buffer RAM test failed (%s board, %u bytes): %u bad "
+			"bytes, first at 0x%05x (wrote %02x, read %02x); unit not attached\n",
+			u->code, u->info.board, len, bad, first, want, got);
+		return -EIO;
+	}
+	return 0;
+}
+
 static int unit_probe(struct bpfd_unit *u, u16 types[BPFD_MAX_DRIVES])
 {
 	u8 ver[16], cmd = FD_VERSION;
 	u16 id, sw[BPFD_EE_SERIAL_LEN / 2];
 	unsigned int n;
-	int i, ret;
+	int ret;
 
-	ret = reg_wr(u, BP_REG_EEGATE, 0x40);
-	ret = ret ?: ee_read_word(u, 0, &id);
-	for (i = 0; i < BPFD_MAX_DRIVES && !ret; i++)
-		ret = ee_read_word(u, 3 + i, &types[i]);
-	for (i = 0; i < BPFD_EE_SERIAL_LEN / 2 && !ret; i++)
-		ret = ee_read_word(u, BPFD_EE_SERIAL_WORD + i, &sw[i]);
-	reg_wr(u, BP_REG_EEGATE, 0x00);
+	ret = ee_read_words(u, 0, 1, &id);
+	ret = ret ?: ee_read_words(u, 3, BPFD_MAX_DRIVES, types);
+	ret = ret ?: ee_read_words(u, BPFD_EE_SERIAL_WORD, BPFD_EE_SERIAL_LEN / 2, sw);
 	if (ret)
 		return ret;
 	if ((id >> 8) != u->code || (u8)~(id >> 8) != (id & 0xFF))
@@ -2029,13 +2260,61 @@ static int unit_probe(struct bpfd_unit *u, u16 types[BPFD_MAX_DRIVES])
 			 u->code, id);
 	decode_serial(u, sw);
 
+	if (dramtest) {
+		ret = dram_test(u);
+		if (ret)
+			return ret;
+	}
+
 	ret = fdc_reset(u);
-	ret = ret ?: fdc(u, &cmd, 1, 0, 500, ver, &n);
+	if (ret || !u->info.fdc_version)
+		return ret;
+	ret = fdc(u, &cmd, 1, 0, 500, ver, &n);
 	if (ret)
 		return ret;
 	if (n != 1 || ver[0] != 0x90)
 		dev_warn(u->parent, "unit %u: unexpected FDC VERSION %02x\n", u->code, ver[0]);
 	return 0;
+}
+
+/*
+ * Applies a `types` entry for this unit: CODE:T0[:T1]. Returns true if one
+ * was found; malformed entries are reported and ignored.
+ */
+static bool types_override(struct bpfd_unit *u, u16 words[BPFD_MAX_DRIVES])
+{
+	int i;
+
+	for (i = 0; i < ntype_args; i++) {
+		char tmp[24], *p = tmp, *tok;
+		u16 w[BPFD_MAX_DRIVES] = { 0xFF, 0xFF };
+		unsigned int slot = 0;
+		u8 v;
+
+		strscpy(tmp, type_args[i], sizeof(tmp));
+		tok = strsep(&p, ":");
+		if (!tok || kstrtou8(tok, 10, &v) || v != u->code)
+			continue;
+		while ((tok = strsep(&p, ":")) && slot < BPFD_MAX_DRIVES) {
+			if (!strcmp(tok, "-")) {
+				w[slot++] = 0xFF;
+				continue;
+			}
+			if (kstrtou8(tok, 10, &v) || v >= ARRAY_SIZE(drive_type_names)) {
+				slot = 0;
+				break;
+			}
+			w[slot++] = v;
+		}
+		if (!slot || tok) {
+			dev_warn(u->parent, "unit %u: ignoring malformed types entry \"%s\"\n",
+				 u->code, type_args[i]);
+			return false;
+		}
+		memcpy(words, w, sizeof(w));
+		return true;
+	}
+	return false;
 }
 
 struct bpfd_unit *bpfd_unit_create(const struct bpfd_transport_ops *ops, void *ctx,
@@ -2060,12 +2339,24 @@ struct bpfd_unit *bpfd_unit_create(const struct bpfd_transport_ops *ops, void *c
 	ret = session_begin(u);
 	if (ret)
 		goto err_free;
+	u->info.board = "50772";
+	u->info.buf_bytes = 2 * BPFD_BUF_HALF;
+	u->info.seq_buffer = false;
+	u->info.fdc_version = true;
+	u->info.dskchg_high = false;
+	if (ops->unit_info)
+		ops->unit_info(ctx, &u->info);
+	u->chain = ops->fdc_chain && !u->info.seq_buffer;
+	u->stream = !!ops->fdc_stream;
 	ret = unit_probe(u, types);
 	session_end(u);
 	if (ret)
 		goto err_free;
 
-	dev_info(parent, "unit %u: serial %s\n", code, u->serial[0] ? u->serial : "(not found)");
+	dev_info(parent, "unit %u: %s board, serial %s\n", code, u->info.board,
+		 u->serial[0] ? u->serial : "(not found)");
+	if (types_override(u, types))
+		dev_info(parent, "unit %u: drive types from the types parameter\n", code);
 	for (i = 0; i < BPFD_MAX_DRIVES; i++) {
 		struct bpfd_drive *d = &u->drv[i];
 
@@ -2073,6 +2364,7 @@ struct bpfd_unit *bpfd_unit_create(const struct bpfd_transport_ops *ops, void *c
 			continue;
 		d->unit = u;
 		d->nr = i;
+		d->idx = u->ndrives;
 		d->type = types[i] & 0x0F;
 		d->recal_needed = true;
 		ret = drive_add_disk(d);
@@ -2129,5 +2421,5 @@ static void __exit bpfd_exit(void)
 module_init(bpfd_init);
 module_exit(bpfd_exit);
 
-MODULE_DESCRIPTION("Backpack parallel-port floppy core (50772 / PC8477)");
+MODULE_DESCRIPTION("Backpack parallel-port floppy core (50772 and 40772 boards)");
 MODULE_LICENSE("GPL");

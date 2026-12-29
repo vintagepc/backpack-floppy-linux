@@ -1,13 +1,19 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Backpack parallel-port floppy (Micro Solutions 50772 + PC8477 FDC):
- * transport-independent core interface.
+ * Backpack parallel-port floppy: transport-independent core interface.
  *
- * A transport provides register-level access to one 50772 unit identified
- * by its select code. All calls between session_begin() and session_end()
- * belong to one connected session; the transport serialises sessions with
- * any other devices sharing the port and returns the port to its idle
- * (passthrough) state at session_end().
+ * A transport provides register-level access to one unit identified by its
+ * select code. All calls between session_begin() and session_end() belong to
+ * one connected session; the transport serialises sessions with any other
+ * devices sharing the port and returns the port to its idle (passthrough)
+ * state at session_end().
+ *
+ * The core addresses every board through the 50772 register window below.
+ * A transport for another board translates the subset the core uses: FDC
+ * DOR, MSR, data, DIR/DCR; DMA control, count, index and buffer pointer; the
+ * buffer port. Boards whose buffer pointer can only be reset report
+ * seq_buffer in their unit info and accept 0 as the only pointer and index
+ * value.
  */
 #ifndef BPFD_H
 #define BPFD_H
@@ -52,6 +58,41 @@ struct bpfd_chain {
 	unsigned int timeout_ms;
 };
 
+/*
+ * Streamed READ DATA or WRITE DATA (see fdc_stream): `len` bytes into `buf`
+ * as they arrive (read), or from `buf` ahead of the DMA (write; not
+ * modified), in one DMA. With `cmd2` set, `cmd` transfers the first `len1`
+ * bytes; when it has ended normally, or at the end of the cylinder without
+ * terminal count (ST0 IC 01, ST1 EN only, ST2 0), `cmd2` is issued at once
+ * and transfers the rest. Its results go to res1/nres1; nres stays 0 if
+ * `cmd2` was not issued.
+ */
+struct bpfd_stream {
+	const u8 *cmd;
+	unsigned int ncmd;
+	const u8 *cmd2;			/* optional second command, or NULL */
+	unsigned int ncmd2;
+	unsigned int len1;		/* bytes of `cmd` when cmd2 is set */
+	bool write;
+	u8 *buf;
+	unsigned int len;
+	unsigned int timeout_ms;
+	u8 res1[16];			/* out: results of `cmd` when cmd2 is set */
+	unsigned int nres1;
+	u8 res[16];			/* out: results of the last command issued */
+	unsigned int nres;
+};
+
+/* Board properties of the connected unit (see unit_info). */
+struct bpfd_unit_info {
+	const char *board;		/* board/ASIC name for messages */
+	unsigned int buf_bytes;		/* buffer RAM usable from pointer 0 */
+	bool seq_buffer;		/* pointer can only be reset to 0: one transfer
+					   at a time, no fdc_chain */
+	bool fdc_version;		/* FDC answers VERSION with 0x90 */
+	bool dskchg_high;		/* DIR bit 7 = 1 means disk changed (else 0) */
+};
+
 struct bpfd_transport_ops {
 	/* Connects to the unit (select handshake); -ENODEV if it does not answer. */
 	int (*session_begin)(void *ctx, u8 code);
@@ -73,6 +114,24 @@ struct bpfd_transport_ops {
 	 * uses rotational-latency-free, pipelined transfers.
 	 */
 	int (*fdc_chain)(void *ctx, struct bpfd_chain *ch);
+	/*
+	 * Optional, called inside a session. Without it the unit is a 50772
+	 * with 128 KiB of buffer RAM.
+	 */
+	void (*unit_info)(void *ctx, struct bpfd_unit_info *info);
+	/*
+	 * Optional: reads one 16-bit word of the configuration EEPROM (93C46)
+	 * with the READ instruction only. -EOPNOTSUPP selects the 50772
+	 * register sequence in the core.
+	 */
+	int (*ee_read)(void *ctx, u8 addr, u16 *word);
+	/*
+	 * Optional: runs a streamed transfer (struct bpfd_stream), with the
+	 * buffer transferred while the DMA runs. The transport sets up and
+	 * ends the DMA itself. -EOPNOTSUPP selects fdc_cmd with
+	 * buf_read/buf_write.
+	 */
+	int (*fdc_stream)(void *ctx, struct bpfd_stream *s);
 };
 
 struct bpfd_unit;

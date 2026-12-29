@@ -77,7 +77,12 @@ class Ops(list):
     def frob(self, m, v): return self._a(ppusb.OP_FROB_CTRL, m, v)
     def status(self): return self._a(ppusb.OP_GET_STATUS)
     def frob_status(self, m, v): return self._a(ppusb.OP_FROB_STATUS, m, v)
-    def delay(self, us=TINY_DELAY_US): return self._a(ppusb.OP_DELAY_US, min(us, 255))
+    def delay(self, us=TINY_DELAY_US):
+        """Delays above 255 us (one engine op) are split into consecutive ops."""
+        while us > 0:
+            self._a(ppusb.OP_DELAY_US, min(us, 255))
+            us -= 255
+        return self
 
 
 def nibble_byte(s1, s2):
@@ -236,6 +241,21 @@ class BP50772:
         ops.set_data(data[0])
         self._d(ops)
         ops.frob(STROBE, STROBE)
+        if getattr(self.e, 'native', False):
+            # native port: one INIT toggle per byte from the host, in batches
+            self.e.run_ops(ops)
+            first = True
+            for off in range(0, len(data), 512):
+                ops = Ops()
+                for b in data[off:off + 512]:
+                    if not first:
+                        ops.set_data(b)
+                    first = False
+                    ops.frob(0, INIT)
+                    if settle:
+                        ops.delay(settle)
+                self.e.run_ops(ops)
+            return
         for off in range(0, len(data), 0xFFFF):
             ops.append(ppusb.Stream(data[off:off + 0xFFFF], 0, INIT, settle))
         self.e.run_ops(ops)
@@ -272,6 +292,21 @@ class BP50772:
         self._d(ops)
         ops.frob(STROBE, 0)
         self._d(ops)
+        if getattr(self.e, 'native', False):
+            # native port: per byte INIT toggle, STATUS, INIT toggle, STATUS
+            self.e.run_ops(ops)
+            us = max(settle, 1)
+            out = bytearray()
+            left = count
+            while left:
+                n = min(left, 512)
+                ops = Ops()
+                for _ in range(n):
+                    ops.frob(0, INIT).delay(us).status().frob(0, INIT).delay(us).status()
+                r = self.e.run_ops(ops)
+                out += bytes(nibble_byte(r[2 * i], r[2 * i + 1]) for i in range(n))
+                left -= n
+            return bytes(out)
         if fast:
             out = bytearray()
             left = count

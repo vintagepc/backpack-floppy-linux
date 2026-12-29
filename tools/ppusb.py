@@ -8,8 +8,11 @@ the op output bytes; the firmware trailer is checked and stripped. Register
 values follow PC SPP semantics (see firmware/ppfw.c).
 """
 
-import usb.core
-import usb.util
+try:
+    import usb.core
+    import usb.util
+except ImportError:         # native-port tools (ppnative) run without pyusb
+    usb = None
 
 VID = 0x0AC9
 PID = 0x0000
@@ -127,6 +130,8 @@ class Batch:
 
 class Engine:
     def __init__(self, dev=None, timeout_ms=2000):
+        if usb is None:
+            raise EngineError('pyusb is not installed')
         self.dev = dev or usb.core.find(idVendor=VID, idProduct=PID)
         if self.dev is None:
             raise EngineError('cable not found')
